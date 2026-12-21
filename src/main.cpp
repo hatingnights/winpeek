@@ -18,6 +18,7 @@ constexpr int IDC_LISTVIEW = 101;
 constexpr int IDC_BTN_REFRESH = 102;
 constexpr int IDC_BTN_KILL = 103;
 constexpr int IDC_LBL_STATS = 104;
+constexpr int IDC_BTN_MODULES = 105;
 
 struct ProcEntry {
     DWORD pid;
@@ -130,6 +131,66 @@ void refresh_ui() {
     InvalidateRect(g_hwndList, nullptr, FALSE);
 }
 
+void inspect_selected_modules(HWND hwnd) {
+    int sel = ListView_GetNextItem(g_hwndList, -1, LVNI_SELECTED);
+    if (sel < 0) return;
+
+    wchar_t pid_buf[16]{}, name_buf[260]{};
+    ListView_GetItemText(g_hwndList, sel, 0, pid_buf, 16);
+    ListView_GetItemText(g_hwndList, sel, 1, name_buf, 260);
+    DWORD pid = static_cast<DWORD>(std::wcstoul(pid_buf, nullptr, 10));
+
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid);
+    if (snap == INVALID_HANDLE_VALUE) {
+        MessageBoxW(hwnd, L"Unable to read modules (access denied or 64/32-bit mismatch).", L"winpeek - Modules", MB_ICONWARNING);
+        return;
+    }
+
+    std::wstring title = std::wstring(L"Modules: ") + name_buf + L" (PID " + pid_buf + L")";
+    HWND modWin = CreateWindowExW(
+        0, L"WinPeekModWindow", title.c_str(),
+        WS_OVERLAPPEDWINDOW | WS_VISIBLE, CW_USEDEFAULT, CW_USEDEFAULT, 620, 420,
+        hwnd, nullptr, GetModuleHandleW(nullptr), nullptr);
+    if (!modWin) {
+        CloseHandle(snap);
+        return;
+    }
+
+    HFONT hFont = static_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT));
+    HWND lv = CreateWindowExW(WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"",
+        WS_CHILD | WS_VISIBLE | LVS_REPORT | LVS_SINGLESEL,
+        8, 8, 588, 365, modWin, nullptr, nullptr, nullptr);
+    ListView_SetExtendedListViewStyle(lv, LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES | LVS_EX_DOUBLEBUFFER);
+    SendMessageW(lv, WM_SETFONT, reinterpret_cast<WPARAM>(hFont), TRUE);
+
+    LVCOLUMNW col{};
+    col.mask = LVCF_TEXT | LVCF_WIDTH;
+    col.pszText = const_cast<LPWSTR>(L"Base Address"); col.cx = 140; ListView_InsertColumn(lv, 0, &col);
+    col.pszText = const_cast<LPWSTR>(L"Size (KB)");    col.cx = 100; ListView_InsertColumn(lv, 1, &col);
+    col.pszText = const_cast<LPWSTR>(L"Module");       col.cx = 320; ListView_InsertColumn(lv, 2, &col);
+
+    MODULEENTRY32W me{};
+    me.dwSize = sizeof(me);
+    int idx = 0;
+    if (Module32FirstW(snap, &me)) {
+        do {
+            wchar_t base_buf[32]{}, size_buf[32]{};
+            std::swprintf(base_buf, 32, L"0x%p", me.modBaseAddr);
+            std::swprintf(size_buf, 32, L"%lu KB", me.modBaseSize / 1024);
+
+            LVITEMW item{};
+            item.mask = LVIF_TEXT;
+            item.iItem = idx;
+            item.pszText = base_buf;
+            ListView_InsertItem(lv, &item);
+            ListView_SetItemText(lv, idx, 1, size_buf);
+            ListView_SetItemText(lv, idx, 2, me.szModule);
+            ++idx;
+        } while (Module32NextW(snap, &me));
+    }
+    CloseHandle(snap);
+}
+
 void kill_selected_process(HWND hwnd) {
     int sel = ListView_GetNextItem(g_hwndList, -1, LVNI_SELECTED);
     if (sel < 0) return;
@@ -160,12 +221,17 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         SendMessageW(g_hwndStats, WM_SETFONT, reinterpret_cast<WPARAM>(hFont), TRUE);
 
         HWND btnRefresh = CreateWindowExW(0, L"BUTTON", L"Refresh",
-            WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 580, 8, 85, 26, hwnd,
+            WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 490, 8, 82, 26, hwnd,
             reinterpret_cast<HMENU>(IDC_BTN_REFRESH), nullptr, nullptr);
         SendMessageW(btnRefresh, WM_SETFONT, reinterpret_cast<WPARAM>(hFont), TRUE);
 
+        HWND btnModules = CreateWindowExW(0, L"BUTTON", L"Modules",
+            WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 578, 8, 85, 26, hwnd,
+            reinterpret_cast<HMENU>(IDC_BTN_MODULES), nullptr, nullptr);
+        SendMessageW(btnModules, WM_SETFONT, reinterpret_cast<WPARAM>(hFont), TRUE);
+
         HWND btnKill = CreateWindowExW(0, L"BUTTON", L"End Task",
-            WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 672, 8, 85, 26, hwnd,
+            WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 669, 8, 88, 26, hwnd,
             reinterpret_cast<HMENU>(IDC_BTN_KILL), nullptr, nullptr);
         SendMessageW(btnKill, WM_SETFONT, reinterpret_cast<WPARAM>(hFont), TRUE);
 
@@ -211,8 +277,16 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         break;
     case WM_COMMAND:
         if (LOWORD(wParam) == IDC_BTN_REFRESH) refresh_ui();
+        else if (LOWORD(wParam) == IDC_BTN_MODULES) inspect_selected_modules(hwnd);
         else if (LOWORD(wParam) == IDC_BTN_KILL) kill_selected_process(hwnd);
         break;
+    case WM_NOTIFY: {
+        auto* nm = reinterpret_cast<NMHDR*>(lParam);
+        if (nm->idFrom == IDC_LISTVIEW && nm->code == NM_DBLCLK) {
+            inspect_selected_modules(hwnd);
+        }
+        break;
+    }
     case WM_DESTROY:
         KillTimer(hwnd, TIMER_REFRESH);
         PostQuitMessage(0);
@@ -236,6 +310,14 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int nCmdShow) {
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
     RegisterClassW(&wc);
+
+    WNDCLASSW mwc{};
+    mwc.lpfnWndProc = DefWindowProcW;
+    mwc.hInstance = hInst;
+    mwc.lpszClassName = L"WinPeekModWindow";
+    mwc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    mwc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
+    RegisterClassW(&mwc);
 
     HWND hwnd = CreateWindowExW(
         0, wc.lpszClassName, L"winpeek - System & Process Monitor",

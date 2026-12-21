@@ -2,6 +2,8 @@
 #include <windows.h>
 #include <tlhelp32.h>
 
+#include <algorithm>
+#include <cctype>
 #include <cstdlib>
 #include <iomanip>
 #include <iostream>
@@ -30,6 +32,13 @@ std::string wide_to_utf8(const wchar_t* wstr) {
     std::string out(static_cast<std::size_t>(len - 1), '\0');
     WideCharToMultiByte(CP_UTF8, 0, wstr, -1, out.data(), len, nullptr, nullptr);
     return out;
+}
+
+std::string to_lower(std::string s) {
+    std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) {
+        return static_cast<char>(std::tolower(c));
+    });
+    return s;
 }
 
 std::string json_escape(const std::string& s) {
@@ -84,10 +93,81 @@ std::vector<ModuleInfo> list_modules(DWORD pid) {
     return result;
 }
 
+void print_processes_table(const std::vector<ProcessInfo>& procs, const std::string& filter = {}) {
+    const std::string f_low = to_lower(filter);
+    std::cout << std::left << std::setw(8) << "PID"
+              << std::setw(8) << "PPID"
+              << std::setw(10) << "THREADS"
+              << "NAME\n"
+              << std::string(52, '-') << "\n";
+    std::size_t shown = 0;
+    for (const auto& p : procs) {
+        if (!f_low.empty() && to_lower(p.name).find(f_low) == std::string::npos) {
+            continue;
+        }
+        std::cout << std::left << std::setw(8) << p.pid
+                  << std::setw(8) << p.ppid
+                  << std::setw(10) << p.threads
+                  << p.name << "\n";
+        ++shown;
+    }
+    std::cout << "\nTotal: " << shown << " process(es)\n";
+}
+
+void print_modules_table(DWORD pid) {
+    auto mods = list_modules(pid);
+    if (mods.empty()) {
+        std::cout << "No modules found for PID " << pid << " (access denied or invalid PID).\n";
+        return;
+    }
+    std::cout << std::left << std::setw(18) << "BASE"
+              << std::setw(12) << "SIZE" << "MODULE\n"
+              << std::string(52, '-') << "\n";
+    for (const auto& m : mods) {
+        std::cout << "0x" << std::hex << std::setw(16) << std::left << m.base << std::dec
+                  << std::setw(12) << m.size << m.name << "\n";
+    }
+    std::cout << "\nTotal: " << mods.size() << " module(s)\n";
+}
+
+void run_interactive() {
+    while (true) {
+        std::cout << "\n=== winpeek - Windows Process & Module Inspector ===\n"
+                  << "  1. List all processes\n"
+                  << "  2. Search process by name\n"
+                  << "  3. Inspect modules by PID\n"
+                  << "  0. Exit\n"
+                  << "> ";
+
+        std::string choice;
+        if (!std::getline(std::cin, choice)) break;
+
+        if (choice == "1") {
+            print_processes_table(list_processes());
+        } else if (choice == "2") {
+            std::cout << "Filter name: ";
+            std::string filter;
+            std::getline(std::cin, filter);
+            print_processes_table(list_processes(), filter);
+        } else if (choice == "3") {
+            std::cout << "PID: ";
+            std::string pid_str;
+            std::getline(std::cin, pid_str);
+            DWORD pid = static_cast<DWORD>(std::strtoul(pid_str.c_str(), nullptr, 10));
+            print_modules_table(pid);
+        } else if (choice == "0" || choice == "q" || choice == "exit") {
+            break;
+        } else {
+            std::cout << "Invalid option.\n";
+        }
+    }
+}
+
 void print_help() {
     std::cout << "winpeek - Lightweight Windows process & module inspector\n\n"
               << "Usage:\n"
-              << "  winpeek [--json]            List running processes\n"
+              << "  winpeek                     Launch interactive mode\n"
+              << "  winpeek --list [--json]     List running processes\n"
               << "  winpeek --modules <pid>     List loaded modules for PID\n"
               << "  winpeek --help              Show this help\n";
 }
@@ -95,7 +175,13 @@ void print_help() {
 } // namespace
 
 int main(int argc, char* argv[]) {
+    if (argc == 1) {
+        run_interactive();
+        return 0;
+    }
+
     bool json = false;
+    bool list_mode = false;
     DWORD target_pid = 0;
     bool show_modules = false;
 
@@ -106,6 +192,9 @@ int main(int argc, char* argv[]) {
             return 0;
         } else if (arg == "--json") {
             json = true;
+            list_mode = true;
+        } else if (arg == "--list") {
+            list_mode = true;
         } else if (arg == "--modules" && i + 1 < argc) {
             show_modules = true;
             target_pid = static_cast<DWORD>(std::strtoul(argv[++i], nullptr, 10));
@@ -113,8 +202,8 @@ int main(int argc, char* argv[]) {
     }
 
     if (show_modules) {
-        auto mods = list_modules(target_pid);
         if (json) {
+            auto mods = list_modules(target_pid);
             std::cout << "[\n";
             for (std::size_t i = 0; i < mods.size(); ++i) {
                 std::cout << "  {\"base\":\"0x" << std::hex << mods[i].base << std::dec
@@ -124,37 +213,25 @@ int main(int argc, char* argv[]) {
             }
             std::cout << "]\n";
         } else {
-            std::cout << std::left << std::setw(18) << "BASE"
-                      << std::setw(12) << "SIZE" << "MODULE\n";
-            for (const auto& m : mods) {
-                std::cout << "0x" << std::hex << std::setw(16) << std::left << m.base << std::dec
-                          << std::setw(12) << m.size << m.name << "\n";
-            }
+            print_modules_table(target_pid);
         }
         return 0;
     }
 
-    auto procs = list_processes();
-    if (json) {
-        std::cout << "[\n";
-        for (std::size_t i = 0; i < procs.size(); ++i) {
-            std::cout << "  {\"pid\":" << procs[i].pid
-                      << ",\"ppid\":" << procs[i].ppid
-                      << ",\"threads\":" << procs[i].threads
-                      << ",\"name\":\"" << json_escape(procs[i].name) << "\"}"
-                      << (i + 1 < procs.size() ? "," : "") << "\n";
-        }
-        std::cout << "]\n";
-    } else {
-        std::cout << std::left << std::setw(8) << "PID"
-                  << std::setw(8) << "PPID"
-                  << std::setw(10) << "THREADS"
-                  << "NAME\n";
-        for (const auto& p : procs) {
-            std::cout << std::left << std::setw(8) << p.pid
-                      << std::setw(8) << p.ppid
-                      << std::setw(10) << p.threads
-                      << p.name << "\n";
+    if (list_mode) {
+        auto procs = list_processes();
+        if (json) {
+            std::cout << "[\n";
+            for (std::size_t i = 0; i < procs.size(); ++i) {
+                std::cout << "  {\"pid\":" << procs[i].pid
+                          << ",\"ppid\":" << procs[i].ppid
+                          << ",\"threads\":" << procs[i].threads
+                          << ",\"name\":\"" << json_escape(procs[i].name) << "\"}"
+                          << (i + 1 < procs.size() ? "," : "") << "\n";
+            }
+            std::cout << "]\n";
+        } else {
+            print_processes_table(procs);
         }
     }
 

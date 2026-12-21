@@ -1,239 +1,255 @@
 #define WIN32_LEAN_AND_MEAN
+#define UNICODE
+#define _UNICODE
 #include <windows.h>
+#include <commctrl.h>
+#include <psapi.h>
 #include <tlhelp32.h>
 
 #include <algorithm>
-#include <cctype>
-#include <cstdlib>
-#include <iomanip>
-#include <iostream>
+#include <cstdio>
 #include <string>
 #include <vector>
 
 namespace {
 
-struct ProcessInfo {
+constexpr UINT_PTR TIMER_REFRESH = 1;
+constexpr int IDC_LISTVIEW = 101;
+constexpr int IDC_BTN_REFRESH = 102;
+constexpr int IDC_BTN_KILL = 103;
+constexpr int IDC_LBL_STATS = 104;
+
+struct ProcEntry {
     DWORD pid;
-    DWORD ppid;
     DWORD threads;
-    std::string name;
+    double ram_mb;
+    std::wstring name;
 };
 
-struct ModuleInfo {
-    std::uintptr_t base;
-    DWORD size;
-    std::string name;
-};
+HWND g_hwndList = nullptr;
+HWND g_hwndStats = nullptr;
+ULONGLONG g_prevIdle = 0;
+ULONGLONG g_prevKernel = 0;
+ULONGLONG g_prevUser = 0;
 
-std::string wide_to_utf8(const wchar_t* wstr) {
-    if (!wstr || !*wstr) return {};
-    int len = WideCharToMultiByte(CP_UTF8, 0, wstr, -1, nullptr, 0, nullptr, nullptr);
-    if (len <= 1) return {};
-    std::string out(static_cast<std::size_t>(len - 1), '\0');
-    WideCharToMultiByte(CP_UTF8, 0, wstr, -1, out.data(), len, nullptr, nullptr);
-    return out;
+ULONGLONG filetime_to_ull(const FILETIME& ft) {
+    return (static_cast<ULONGLONG>(ft.dwHighDateTime) << 32) | ft.dwLowDateTime;
 }
 
-std::string to_lower(std::string s) {
-    std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) {
-        return static_cast<char>(std::tolower(c));
-    });
-    return s;
-}
+double get_cpu_usage() {
+    FILETIME idle{}, kernel{}, user{};
+    if (!GetSystemTimes(&idle, &kernel, &user)) return 0.0;
 
-std::string json_escape(const std::string& s) {
-    std::string out;
-    out.reserve(s.size());
-    for (char c : s) {
-        if (c == '"') out += "\\\"";
-        else if (c == '\\') out += "\\\\";
-        else out += c;
+    ULONGLONG i = filetime_to_ull(idle);
+    ULONGLONG k = filetime_to_ull(kernel);
+    ULONGLONG u = filetime_to_ull(user);
+
+    if (g_prevKernel == 0 && g_prevUser == 0) {
+        g_prevIdle = i;
+        g_prevKernel = k;
+        g_prevUser = u;
+        return 0.0;
     }
-    return out;
+
+    ULONGLONG diffIdle = i - g_prevIdle;
+    ULONGLONG diffTotal = (k - g_prevKernel) + (u - g_prevUser);
+    g_prevIdle = i;
+    g_prevKernel = k;
+    g_prevUser = u;
+
+    if (diffTotal == 0) return 0.0;
+    double usage = (1.0 - static_cast<double>(diffIdle) / static_cast<double>(diffTotal)) * 100.0;
+    return std::clamp(usage, 0.0, 100.0);
 }
 
-std::vector<ProcessInfo> list_processes() {
-    std::vector<ProcessInfo> result;
+std::vector<ProcEntry> collect_processes() {
+    std::vector<ProcEntry> list;
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-    if (snap == INVALID_HANDLE_VALUE) return result;
+    if (snap == INVALID_HANDLE_VALUE) return list;
 
     PROCESSENTRY32W pe{};
     pe.dwSize = sizeof(pe);
     if (Process32FirstW(snap, &pe)) {
         do {
-            result.push_back({
-                pe.th32ProcessID,
-                pe.th32ParentProcessID,
-                pe.cntThreads,
-                wide_to_utf8(pe.szExeFile)
-            });
+            double ram_mb = 0.0;
+            HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, FALSE, pe.th32ProcessID);
+            if (hProc) {
+                PROCESS_MEMORY_COUNTERS pmc{};
+                if (GetProcessMemoryInfo(hProc, &pmc, sizeof(pmc))) {
+                    ram_mb = static_cast<double>(pmc.WorkingSetSize) / (1024.0 * 1024.0);
+                }
+                CloseHandle(hProc);
+            }
+            list.push_back({pe.th32ProcessID, pe.cntThreads, ram_mb, pe.szExeFile});
         } while (Process32NextW(snap, &pe));
     }
     CloseHandle(snap);
-    return result;
+
+    std::sort(list.begin(), list.end(), [](const ProcEntry& a, const ProcEntry& b) {
+        return a.ram_mb > b.ram_mb;
+    });
+    return list;
 }
 
-std::vector<ModuleInfo> list_modules(DWORD pid) {
-    std::vector<ModuleInfo> result;
-    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid);
-    if (snap == INVALID_HANDLE_VALUE) return result;
+void refresh_ui() {
+    MEMORYSTATUSEX mem{};
+    mem.dwLength = sizeof(mem);
+    GlobalMemoryStatusEx(&mem);
 
-    MODULEENTRY32W me{};
-    me.dwSize = sizeof(me);
-    if (Module32FirstW(snap, &me)) {
-        do {
-            result.push_back({
-                reinterpret_cast<std::uintptr_t>(me.modBaseAddr),
-                me.modBaseSize,
-                wide_to_utf8(me.szModule)
-            });
-        } while (Module32NextW(snap, &me));
+    double total_gb = static_cast<double>(mem.ullTotalPhys) / (1024.0 * 1024.0 * 1024.0);
+    double used_gb = static_cast<double>(mem.ullTotalPhys - mem.ullAvailPhys) / (1024.0 * 1024.0 * 1024.0);
+    double cpu = get_cpu_usage();
+    auto procs = collect_processes();
+
+    wchar_t stats[256]{};
+    std::swprintf(stats, 256, L"CPU: %.1f%%   |   RAM: %.2f / %.2f GB (%lu%%)   |   Processes: %zu",
+                  cpu, used_gb, total_gb, mem.dwMemoryLoad, procs.size());
+    SetWindowTextW(g_hwndStats, stats);
+
+    SendMessageW(g_hwndList, WM_SETREDRAW, FALSE, 0);
+    ListView_DeleteAllItems(g_hwndList);
+
+    for (std::size_t i = 0; i < procs.size(); ++i) {
+        wchar_t pid_buf[16]{}, ram_buf[32]{}, thr_buf[16]{};
+        std::swprintf(pid_buf, 16, L"%lu", procs[i].pid);
+        std::swprintf(ram_buf, 32, L"%.1f MB", procs[i].ram_mb);
+        std::swprintf(thr_buf, 16, L"%lu", procs[i].threads);
+
+        LVITEMW item{};
+        item.mask = LVIF_TEXT;
+        item.iItem = static_cast<int>(i);
+        item.pszText = pid_buf;
+        ListView_InsertItem(g_hwndList, &item);
+
+        ListView_SetItemText(g_hwndList, static_cast<int>(i), 1, const_cast<LPWSTR>(procs[i].name.c_str()));
+        ListView_SetItemText(g_hwndList, static_cast<int>(i), 2, ram_buf);
+        ListView_SetItemText(g_hwndList, static_cast<int>(i), 3, thr_buf);
     }
-    CloseHandle(snap);
-    return result;
+
+    SendMessageW(g_hwndList, WM_SETREDRAW, TRUE, 0);
+    InvalidateRect(g_hwndList, nullptr, FALSE);
 }
 
-void print_processes_table(const std::vector<ProcessInfo>& procs, const std::string& filter = {}) {
-    const std::string f_low = to_lower(filter);
-    std::cout << std::left << std::setw(8) << "PID"
-              << std::setw(8) << "PPID"
-              << std::setw(10) << "THREADS"
-              << "NAME\n"
-              << std::string(52, '-') << "\n";
-    std::size_t shown = 0;
-    for (const auto& p : procs) {
-        if (!f_low.empty() && to_lower(p.name).find(f_low) == std::string::npos) {
-            continue;
+void kill_selected_process(HWND hwnd) {
+    int sel = ListView_GetNextItem(g_hwndList, -1, LVNI_SELECTED);
+    if (sel < 0) return;
+
+    wchar_t pid_buf[16]{};
+    ListView_GetItemText(g_hwndList, sel, 0, pid_buf, 16);
+    DWORD pid = static_cast<DWORD>(std::wcstoul(pid_buf, nullptr, 10));
+    if (pid <= 4) return;
+
+    HANDLE hProc = OpenProcess(PROCESS_TERMINATE, FALSE, pid);
+    if (hProc) {
+        TerminateProcess(hProc, 1);
+        CloseHandle(hProc);
+        refresh_ui();
+    } else {
+        MessageBoxW(hwnd, L"Unable to terminate process (access denied).", L"winpeek", MB_ICONWARNING);
+    }
+}
+
+LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    switch (msg) {
+    case WM_CREATE: {
+        HFONT hFont = static_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT));
+
+        g_hwndStats = CreateWindowExW(0, L"STATIC", L"Loading...",
+            WS_CHILD | WS_VISIBLE, 12, 12, 560, 22, hwnd,
+            reinterpret_cast<HMENU>(IDC_LBL_STATS), nullptr, nullptr);
+        SendMessageW(g_hwndStats, WM_SETFONT, reinterpret_cast<WPARAM>(hFont), TRUE);
+
+        HWND btnRefresh = CreateWindowExW(0, L"BUTTON", L"Refresh",
+            WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 580, 8, 85, 26, hwnd,
+            reinterpret_cast<HMENU>(IDC_BTN_REFRESH), nullptr, nullptr);
+        SendMessageW(btnRefresh, WM_SETFONT, reinterpret_cast<WPARAM>(hFont), TRUE);
+
+        HWND btnKill = CreateWindowExW(0, L"BUTTON", L"End Task",
+            WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 672, 8, 85, 26, hwnd,
+            reinterpret_cast<HMENU>(IDC_BTN_KILL), nullptr, nullptr);
+        SendMessageW(btnKill, WM_SETFONT, reinterpret_cast<WPARAM>(hFont), TRUE);
+
+        g_hwndList = CreateWindowExW(WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"",
+            WS_CHILD | WS_VISIBLE | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS,
+            12, 42, 745, 460, hwnd, reinterpret_cast<HMENU>(IDC_LISTVIEW), nullptr, nullptr);
+        ListView_SetExtendedListViewStyle(g_hwndList, LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES | LVS_EX_DOUBLEBUFFER);
+        SendMessageW(g_hwndList, WM_SETFONT, reinterpret_cast<WPARAM>(hFont), TRUE);
+
+        LVCOLUMNW col{};
+        col.mask = LVCF_TEXT | LVCF_WIDTH;
+
+        col.pszText = const_cast<LPWSTR>(L"PID");
+        col.cx = 80;
+        ListView_InsertColumn(g_hwndList, 0, &col);
+
+        col.pszText = const_cast<LPWSTR>(L"Process Name");
+        col.cx = 380;
+        ListView_InsertColumn(g_hwndList, 1, &col);
+
+        col.pszText = const_cast<LPWSTR>(L"RAM Usage");
+        col.cx = 140;
+        ListView_InsertColumn(g_hwndList, 2, &col);
+
+        col.pszText = const_cast<LPWSTR>(L"Threads");
+        col.cx = 110;
+        ListView_InsertColumn(g_hwndList, 3, &col);
+
+        refresh_ui();
+        SetTimer(hwnd, TIMER_REFRESH, 1500, nullptr);
+        break;
+    }
+    case WM_SIZE: {
+        int w = LOWORD(lParam);
+        int h = HIWORD(lParam);
+        if (g_hwndList) {
+            MoveWindow(g_hwndList, 12, 42, w - 24, h - 54, TRUE);
         }
-        std::cout << std::left << std::setw(8) << p.pid
-                  << std::setw(8) << p.ppid
-                  << std::setw(10) << p.threads
-                  << p.name << "\n";
-        ++shown;
+        break;
     }
-    std::cout << "\nTotal: " << shown << " process(es)\n";
-}
-
-void print_modules_table(DWORD pid) {
-    auto mods = list_modules(pid);
-    if (mods.empty()) {
-        std::cout << "No modules found for PID " << pid << " (access denied or invalid PID).\n";
-        return;
+    case WM_TIMER:
+        if (wParam == TIMER_REFRESH) refresh_ui();
+        break;
+    case WM_COMMAND:
+        if (LOWORD(wParam) == IDC_BTN_REFRESH) refresh_ui();
+        else if (LOWORD(wParam) == IDC_BTN_KILL) kill_selected_process(hwnd);
+        break;
+    case WM_DESTROY:
+        KillTimer(hwnd, TIMER_REFRESH);
+        PostQuitMessage(0);
+        break;
+    default:
+        return DefWindowProcW(hwnd, msg, wParam, lParam);
     }
-    std::cout << std::left << std::setw(18) << "BASE"
-              << std::setw(12) << "SIZE" << "MODULE\n"
-              << std::string(52, '-') << "\n";
-    for (const auto& m : mods) {
-        std::cout << "0x" << std::hex << std::setw(16) << std::left << m.base << std::dec
-                  << std::setw(12) << m.size << m.name << "\n";
-    }
-    std::cout << "\nTotal: " << mods.size() << " module(s)\n";
-}
-
-void run_interactive() {
-    while (true) {
-        std::cout << "\n=== winpeek - Windows Process & Module Inspector ===\n"
-                  << "  1. List all processes\n"
-                  << "  2. Search process by name\n"
-                  << "  3. Inspect modules by PID\n"
-                  << "  0. Exit\n"
-                  << "> ";
-
-        std::string choice;
-        if (!std::getline(std::cin, choice)) break;
-
-        if (choice == "1") {
-            print_processes_table(list_processes());
-        } else if (choice == "2") {
-            std::cout << "Filter name: ";
-            std::string filter;
-            std::getline(std::cin, filter);
-            print_processes_table(list_processes(), filter);
-        } else if (choice == "3") {
-            std::cout << "PID: ";
-            std::string pid_str;
-            std::getline(std::cin, pid_str);
-            DWORD pid = static_cast<DWORD>(std::strtoul(pid_str.c_str(), nullptr, 10));
-            print_modules_table(pid);
-        } else if (choice == "0" || choice == "q" || choice == "exit") {
-            break;
-        } else {
-            std::cout << "Invalid option.\n";
-        }
-    }
-}
-
-void print_help() {
-    std::cout << "winpeek - Lightweight Windows process & module inspector\n\n"
-              << "Usage:\n"
-              << "  winpeek                     Launch interactive mode\n"
-              << "  winpeek --list [--json]     List running processes\n"
-              << "  winpeek --modules <pid>     List loaded modules for PID\n"
-              << "  winpeek --help              Show this help\n";
+    return 0;
 }
 
 } // namespace
 
-int main(int argc, char* argv[]) {
-    if (argc == 1) {
-        run_interactive();
-        return 0;
+int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int nCmdShow) {
+    INITCOMMONCONTROLSEX icc{sizeof(icc), ICC_LISTVIEW_CLASSES};
+    InitCommonControlsEx(&icc);
+
+    WNDCLASSW wc{};
+    wc.lpfnWndProc = WndProc;
+    wc.hInstance = hInst;
+    wc.lpszClassName = L"WinPeekWindow";
+    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
+    RegisterClassW(&wc);
+
+    HWND hwnd = CreateWindowExW(
+        0, wc.lpszClassName, L"winpeek - System & Process Monitor",
+        WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, 785, 555,
+        nullptr, nullptr, hInst, nullptr);
+
+    if (!hwnd) return 1;
+    ShowWindow(hwnd, nCmdShow);
+    UpdateWindow(hwnd);
+
+    MSG msg{};
+    while (GetMessageW(&msg, nullptr, 0, 0)) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
     }
-
-    bool json = false;
-    bool list_mode = false;
-    DWORD target_pid = 0;
-    bool show_modules = false;
-
-    for (int i = 1; i < argc; ++i) {
-        std::string arg = argv[i];
-        if (arg == "--help" || arg == "-h") {
-            print_help();
-            return 0;
-        } else if (arg == "--json") {
-            json = true;
-            list_mode = true;
-        } else if (arg == "--list") {
-            list_mode = true;
-        } else if (arg == "--modules" && i + 1 < argc) {
-            show_modules = true;
-            target_pid = static_cast<DWORD>(std::strtoul(argv[++i], nullptr, 10));
-        }
-    }
-
-    if (show_modules) {
-        if (json) {
-            auto mods = list_modules(target_pid);
-            std::cout << "[\n";
-            for (std::size_t i = 0; i < mods.size(); ++i) {
-                std::cout << "  {\"base\":\"0x" << std::hex << mods[i].base << std::dec
-                          << "\",\"size\":" << mods[i].size
-                          << ",\"name\":\"" << json_escape(mods[i].name) << "\"}"
-                          << (i + 1 < mods.size() ? "," : "") << "\n";
-            }
-            std::cout << "]\n";
-        } else {
-            print_modules_table(target_pid);
-        }
-        return 0;
-    }
-
-    if (list_mode) {
-        auto procs = list_processes();
-        if (json) {
-            std::cout << "[\n";
-            for (std::size_t i = 0; i < procs.size(); ++i) {
-                std::cout << "  {\"pid\":" << procs[i].pid
-                          << ",\"ppid\":" << procs[i].ppid
-                          << ",\"threads\":" << procs[i].threads
-                          << ",\"name\":\"" << json_escape(procs[i].name) << "\"}"
-                          << (i + 1 < procs.size() ? "," : "") << "\n";
-            }
-            std::cout << "]\n";
-        } else {
-            print_processes_table(procs);
-        }
-    }
-
-    return 0;
+    return static_cast<int>(msg.wParam);
 }
